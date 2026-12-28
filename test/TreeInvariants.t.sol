@@ -32,7 +32,7 @@ contract TreeDropHandler is TreeDropBase {
 
     uint256[SLOTS] public indices;
     address[SLOTS] public participants;
-    bytes32[] public leaves;
+    bytes32[] public slotLeaves;
 
     uint256 public time;
     MoodyRecipient public recipient = new MoodyRecipient();
@@ -74,9 +74,9 @@ contract TreeDropHandler is TreeDropBase {
         ];
         for (uint256 i; i < SLOTS; ++i) {
             participants[i] = makeAddr(string.concat("tree-participant-", vm.toString(i)));
-            leaves.push(_leafOf(indices[i], participants[i]));
+            slotLeaves.push(_leafOf(indices[i], participants[i]));
         }
-        (bytes32 root,) = _rootAndProof(leaves, 0);
+        (bytes32 root,) = _rootAndProof(slotLeaves, 0);
         drop = _deployWithRoot(root);
         time = UNLOCK_AT - 1 hours;
     }
@@ -125,13 +125,26 @@ contract TreeDropHandler is TreeDropBase {
         bytes4 expected = expectedInWindow;
         if (time < UNLOCK_AT) expected = TimeLockMerkleDropH13.NotYetUnlocked.selector;
         if (time >= EXPIRES_AT) expected = TimeLockMerkleDropH13.DropExpired.selector;
-        (, bytes32[] memory proof) = _rootAndProof(leaves, proofSlot);
-        bool ok =
-            _send(caller, abi.encodeCall(TimeLockMerkleDropH13.claim, (indices[slot], leaves[slot], proof)), expected);
+        (, bytes32[] memory proof) = _rootAndProof(slotLeaves, proofSlot);
+        bool ok = _send(
+            caller, abi.encodeCall(TimeLockMerkleDropH13.claim, (indices[slot], slotLeaves[slot], proof)), expected
+        );
         if (ok) {
             ++accepted;
             claimedAt[slot] = time;
         }
+    }
+
+    /// @dev What anyone can form without the tree: its public root as the "leaf", and no proof.
+    function claimRootWithoutProof(uint256 slot, address caller) public {
+        slot %= SLOTS;
+        bytes4 expected = claimedAt[slot] != 0
+            ? TimeLockMerkleDropH13.AlreadyClaimed.selector
+            : TimeLockMerkleDropH13.InvalidProof.selector;
+        if (time < UNLOCK_AT) expected = TimeLockMerkleDropH13.NotYetUnlocked.selector;
+        if (time >= EXPIRES_AT) expected = TimeLockMerkleDropH13.DropExpired.selector;
+        bytes32 root = drop.MERKLE_ROOT();
+        _send(caller, abi.encodeCall(TimeLockMerkleDropH13.claim, (indices[slot], root, _noProof())), expected);
     }
 
     // ------------------------------------------------------------------ ETH
@@ -179,6 +192,16 @@ contract TreeDropHandler is TreeDropBase {
         );
     }
 
+    function sweepToTheDrop() external {
+        _send(
+            OWNER,
+            _sweepCall(address(drop)),
+            time < EXPIRES_AT
+                ? TimeLockMerkleDropH13.NotYetExpired.selector
+                : TimeLockMerkleDropH13.SweepToSelf.selector
+        );
+    }
+
     function sweepAsStranger(address caller) external {
         if (caller == OWNER) caller = alice;
         _send(caller, _sweepCall(caller), TimeLockMerkleDropH13.NotOwner.selector);
@@ -211,7 +234,7 @@ contract TimeLockMerkleDropH13TreeInvariantTest is TreeDropBase {
         handler = new TreeDropHandler();
         drop = handler.dropAddress();
 
-        bytes4[] memory selectors = new bytes4[](11);
+        bytes4[] memory selectors = new bytes4[](13);
         selectors[0] = TreeDropHandler.pass.selector;
         selectors[1] = TreeDropHandler.toNextBoundary.selector;
         selectors[2] = TreeDropHandler.claimOwn.selector;
@@ -224,6 +247,8 @@ contract TimeLockMerkleDropH13TreeInvariantTest is TreeDropBase {
         selectors[9] = TreeDropHandler.sweepAsStranger.selector;
         // Twice, so that claims are common enough to repeat.
         selectors[10] = TreeDropHandler.claimOwn.selector;
+        selectors[11] = TreeDropHandler.claimRootWithoutProof.selector;
+        selectors[12] = TreeDropHandler.sweepToTheDrop.selector;
         targetContract(address(handler));
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
     }
@@ -254,7 +279,7 @@ contract TimeLockMerkleDropH13TreeInvariantTest is TreeDropBase {
                 _assertUnclaimed(handler.indices(slot));
             } else {
                 assertTrue(at >= UNLOCK_AT && at < EXPIRES_AT, "recorded outside the window");
-                _assertClaimed(handler.indices(slot), handler.participants(slot), handler.leaves(slot), at);
+                _assertClaimed(handler.indices(slot), handler.participants(slot), handler.slotLeaves(slot), at);
             }
         }
     }
@@ -304,6 +329,7 @@ contract TimeLockMerkleDropH13TreeInvariantTest is TreeDropBase {
         assertEq(handler.time(), UNLOCK_AT);
         for (uint256 slot; slot < handler.SLOTS(); ++slot) {
             handler.claimWithAnothersProof(slot, slot, bob);
+            handler.claimRootWithoutProof(slot, bob);
             handler.claimOwn(slot);
             handler.claimOwn(slot);
         }
@@ -313,6 +339,7 @@ contract TimeLockMerkleDropH13TreeInvariantTest is TreeDropBase {
         handler.claimOwn(0);
         handler.sweepAsStranger(OWNER);
         handler.sweepToZero();
+        handler.sweepToTheDrop();
         handler.setRecipientMood(false);
         handler.sweep();
         handler.setRecipientMood(true);
@@ -321,7 +348,7 @@ contract TimeLockMerkleDropH13TreeInvariantTest is TreeDropBase {
         assertEq(handler.accepted(), 16);
         assertEq(handler.sweeps(), 1);
         assertEq(handler.moneyOut(), 3 ether);
-        bytes4[8] memory errors = [
+        bytes4[9] memory errors = [
             TimeLockMerkleDropH13.NotYetUnlocked.selector,
             TimeLockMerkleDropH13.DropExpired.selector,
             TimeLockMerkleDropH13.AlreadyClaimed.selector,
@@ -329,6 +356,7 @@ contract TimeLockMerkleDropH13TreeInvariantTest is TreeDropBase {
             TimeLockMerkleDropH13.NotOwner.selector,
             TimeLockMerkleDropH13.NotYetExpired.selector,
             TimeLockMerkleDropH13.ZeroAddress.selector,
+            TimeLockMerkleDropH13.SweepToSelf.selector,
             TimeLockMerkleDropH13.SweepFailed.selector
         ];
         for (uint256 i; i < errors.length; ++i) {

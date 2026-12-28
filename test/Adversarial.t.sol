@@ -66,22 +66,8 @@ contract ForceFeeder {
 /// @notice Inputs the first suites leave out: a wallet's gas, hostile sweep recipients, ETH that
 /// never passed through `receive`, malformed calldata, and trees of every size.
 contract TimeLockMerkleDropH13AdversarialTest is TreeDropBase, WalletGas {
-    uint256 internal constant LEAF_COUNT = 8;
-
-    bytes32[] internal leaves;
-    address[] internal recipients;
-
     function setUp() public {
-        for (uint256 i; i < LEAF_COUNT; ++i) {
-            recipients.push(makeAddr(string.concat("participant-", vm.toString(i))));
-            leaves.push(_leafOf(i, recipients[i]));
-        }
-        (bytes32 root,) = _rootAndProof(leaves, 0);
-        drop = _deployWithRoot(root);
-    }
-
-    function _proof(uint256 i) internal view returns (bytes32[] memory proof) {
-        (, proof) = _rootAndProof(leaves, i);
+        drop = _deployPatchedDrop();
     }
 
     function _sweepTo(address to) internal {
@@ -187,16 +173,14 @@ contract TimeLockMerkleDropH13AdversarialTest is TreeDropBase, WalletGas {
         assertEq(_guardStatus(), 1, "guard must be released");
     }
 
-    /// @dev Naming the drop itself as recipient is an owner's mistake. Whether it is refused or
-    /// accepted is left open here (reported as a finding); either way it must cost nothing.
+    /// @dev Naming the drop itself as recipient is an owner's mistake: refused, and it costs nothing.
     function test_Sweep_NamingTheDropItselfLosesNothing() public {
         vm.deal(address(drop), 1 ether);
         vm.warp(EXPIRES_AT);
-        vm.prank(OWNER);
-        (bool ok,) =
-            address(drop).call(abi.encodeCall(TimeLockMerkleDropH13.sweepAfterExpiry, (payable(address(drop)))));
-        ok;
+        vm.expectRevert(TimeLockMerkleDropH13.SweepToSelf.selector);
+        _sweepTo(address(drop));
         assertEq(address(drop).balance, 1 ether);
+        assertEq(_guardStatus(), 1, "guard must be released");
         _sweepTo(bob);
         assertEq(bob.balance, 1 ether);
     }
@@ -322,10 +306,34 @@ contract TimeLockMerkleDropH13AdversarialTest is TreeDropBase, WalletGas {
         assertEq(address(drop).balance, 1 ether);
     }
 
-    /// @dev Trees of 1 to 128 leaves: each participant's own leaf and proof work once, at their own
-    /// index, and nobody else's proof does.
+    /// @dev The shortest proof there is, one sibling, is accepted: refusing the empty proof must not
+    /// cost the smallest tree its claims.
+    function test_Claim_OneSiblingIsEnough() public {
+        bytes32[] memory pair = new bytes32[](2);
+        pair[0] = _leafOf(0, alice);
+        pair[1] = _leafOf(1, bob);
+        (bytes32 root, bytes32[] memory proofOfAlice) = _rootAndProof(pair, 0);
+        (, bytes32[] memory proofOfBob) = _rootAndProof(pair, 1);
+        assertEq(proofOfAlice.length, 1);
+        drop = _deployWithRoot(root);
+
+        vm.warp(UNLOCK_AT);
+        vm.expectRevert(TimeLockMerkleDropH13.InvalidProof.selector);
+        drop.claim(0, root, _noProof());
+
+        vm.prank(alice);
+        drop.claim(0, pair[0], proofOfAlice);
+        _assertClaimed(0, alice, pair[0], UNLOCK_AT);
+        vm.prank(bob);
+        drop.claim(1, pair[1], proofOfBob);
+        _assertClaimed(1, bob, pair[1], UNLOCK_AT);
+    }
+
+    /// @dev Trees of 2 to 128 leaves: each participant's own leaf and proof work once, at their own
+    /// index, and nobody else's proof does. A tree of one leaf is left out: its only proof is empty,
+    /// and the README tells the requester to rule such a tree out before launch.
     function testFuzz_Claim_TreesOfEverySize(uint256 seed, uint256 depth, uint256 who, uint256 base) public {
-        depth = bound(depth, 0, 7);
+        depth = bound(depth, 1, 7);
         uint256 count = 1 << depth;
         who = bound(who, 0, count - 1);
         base = bound(base, 0, type(uint256).max - count);
@@ -338,11 +346,9 @@ contract TimeLockMerkleDropH13AdversarialTest is TreeDropBase, WalletGas {
         drop = _deployWithRoot(root);
         vm.warp(UNLOCK_AT + seed % 1 days);
 
-        if (count > 1) {
-            (, bytes32[] memory others) = _rootAndProof(tree, (who + 1) % count);
-            vm.expectRevert(TimeLockMerkleDropH13.InvalidProof.selector);
-            drop.claim(base + who, tree[who], others);
-        }
+        (, bytes32[] memory others) = _rootAndProof(tree, (who + 1) % count);
+        vm.expectRevert(TimeLockMerkleDropH13.InvalidProof.selector);
+        drop.claim(base + who, tree[who], others);
         vm.prank(claimant);
         drop.claim(base + who, tree[who], proof);
         _assertClaimed(base + who, claimant, tree[who], UNLOCK_AT + seed % 1 days);
