@@ -32,7 +32,7 @@ Launch facts for the manifest step (this repository contains no `launch.json`; t
 
 - one contract, Solidity name `TimeLockMerkleDropH13` (21 characters);
 - `constructorArgs`: empty;
-- no library is linked (every library function used is internal), runtime size 2 485 bytes;
+- no library is linked (every library function used is internal), runtime size 2 536 bytes;
 - deployment sends no ETH.
 
 The owner is written into the bytecode because the brief asks for zero constructor arguments. It is
@@ -49,7 +49,7 @@ cannot be transferred or renounced: there is no function for either.
 | `isWindowOpen()`                                          | view     | `block.timestamp >= UNLOCK_AT && block.timestamp < EXPIRES_AT` |
 | `isClaimed(uint256 index)`                                | view     | Bit of the packed bitmap |
 | `claimRecord(uint256 index)`                              | view     | `(address claimant, bytes32 leaf, uint64 claimedAt)`, all zero if unclaimed |
-| `verifyLeaf(bytes32 leaf, bytes32[] proof)`               | pure     | `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` |
+| `verifyLeaf(bytes32 leaf, bytes32[] proof)`               | pure     | `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`, nothing more (see the note under `claim`) |
 | `symbol()` / `totalSupply()`                              | pure     | `"TLMD13"` / `0` |
 | `owner()` / `OWNER()`                                     | pure     | The owner address |
 | `DROP_HOUR()`, `UNLOCK_AT()`, `EXPIRES_AT()`, `MERKLE_ROOT()` | pure | The constants |
@@ -61,7 +61,15 @@ Checks run in this order, and the first that fails decides the error:
 1. `block.timestamp < UNLOCK_AT` reverts `NotYetUnlocked()`;
 2. `block.timestamp >= EXPIRES_AT` reverts `DropExpired()`;
 3. `index` already claimed reverts `AlreadyClaimed()`;
-4. `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` false reverts `InvalidProof()`.
+4. an empty `proof`, or `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` false, reverts
+   `InvalidProof()`.
+
+A proof must have at least one sibling. With an empty proof `MerkleProof.verify` only compares
+`leaf` with the root, and the root is a public constant, so without this rule an account that knows
+nothing about the tree could record a claim at any index by passing `MERKLE_ROOT` as the "leaf".
+`verifyLeaf` is left as the plain OpenZeppelin check the brief asks for, so
+`verifyLeaf(MERKLE_ROOT, [])` is `true` while the same pair is refused by `claim`: a `true` answer
+for an empty proof does not mean a claimable leaf.
 
 On success it sets bit `index % 256` of bitmap word `index / 256`, stores
 `(msg.sender, leaf, uint64(block.timestamp))` and emits
@@ -77,8 +85,9 @@ event DropClaimed(
 ### `sweepAfterExpiry`
 
 Guarded by OpenZeppelin `ReentrancyGuard`. Reverts `NotOwner()` for any caller but `OWNER`,
-`NotYetExpired()` while `block.timestamp < EXPIRES_AT`, `ZeroAddress()` for `to == address(0)` and
-`SweepFailed()` if `to` refuses the ETH (the balance then stays and can be swept elsewhere). It
+`NotYetExpired()` while `block.timestamp < EXPIRES_AT`, `ZeroAddress()` for `to == address(0)`,
+`SweepToSelf()` for `to == address(this)` (the ETH would not move, yet a sweep would be announced)
+and `SweepFailed()` if `to` refuses the ETH (the balance then stays and can be swept elsewhere). It
 emits `SweptAfterExpiry(to, amount)`. Sweeping an empty contract succeeds and sends nothing. It can
 be called again for ETH that arrives later.
 
@@ -89,6 +98,12 @@ be called again for ETH that arrives later.
   never hashes anything into a leaf; `leaf` is used exactly as passed.
 - **The leaves are the requester's.** The leaf set under `MERKLE_ROOT` and its proofs are not in
   this repository and were not available to the tests.
+- **The tree has at least two leaves.** `claim` refuses an empty proof (see `claim` above). In a
+  tree of one leaf that leaf is the root and its only proof is the empty one, so a one-leaf
+  hour-13 tree would be **unclaimable** with this contract, for good. The brief does not state
+  the leaf count; a bitmap of indices and a proof argument describe a tree of many leaves, and that
+  is what was built. The requester must confirm it before launch (see "Operational
+  responsibilities").
 - **ETH is optional.** Nothing in the drop needs ETH. ETH sent to the contract is not distributed
   to claimants; it waits for the owner's sweep after expiry.
 - **Chosen by the builder, not stated in the brief:** the contract accepts ETH through `receive()`
@@ -106,17 +121,26 @@ specifies; none of them puts funds at risk, because a claim moves nothing.
    - whoever first submits a valid `(leaf, proof)` for an index holds that index, and a pending
      claim's leaf and proof are visible in the mempool and can be copied;
    - the same leaf can be recorded under any number of different indices;
-   - **the root itself with an empty proof verifies** (`leaf == MERKLE_ROOT`, `proof == []`), as
-     does any interior node of the tree with the rest of its path. This is inherent to
-     `MerkleProof.verify` over a raw leaf, so anyone, with no knowledge of the tree, can record a
-     claim at any free index during the window.
+   - the root itself with an empty proof is **refused** by `claim`, so nobody can record a claim
+     without knowing at least one node of the tree below the root;
+   - **an interior node of the tree, with the rest of its path, still verifies.** This is inherent
+     to `MerkleProof.verify` over a raw leaf. Interior nodes are not secret: every genuine proof
+     that is broadcast or published reveals the ones on its path. Once that happens anyone can
+     record such a node as a "leaf" at any free index. Closing this on chain needs a value the
+     brief does not give: the depth of a balanced tree (to require `proof.length == DEPTH`) or the
+     leaf format (to compute the leaf from its preimage).
 
-   Whoever consumes `DropClaimed` or `claimRecord` must check the recorded `leaf` against the
-   published leaf set, and the index against the one that leaf was assigned, before treating a
-   record as a genuine claim. Someone whose index was taken can still claim under another free
-   index. If binding is wanted on chain, the leaf has to commit to `index` and the claimant and the
-   contract has to compute it (`keccak256(bytes.concat(keccak256(abi.encode(index, msg.sender))))`);
-   that is a different contract and a different root from the ones this brief fixes.
+   Whoever consumes `DropClaimed` or `claimRecord` must, before treating a record as a genuine
+   claim, check that
+   - the recorded `leaf` is in the published leaf set (an interior node never is),
+   - the `index` is the one that leaf was assigned, and
+   - the recorded `claimant` is the recipient that leaf commits to off chain; a record whose
+     claimant is someone else is a copied claim.
+
+   Someone whose index was taken can still claim under another free index. If binding is wanted on
+   chain, the leaf has to commit to `index` and the claimant and the contract has to compute it
+   (`keccak256(bytes.concat(keccak256(abi.encode(index, msg.sender))))`); that is a different
+   contract and a different root from the ones this brief fixes, and a decision for the requester.
 2. **Owner power.** `OWNER` can do one thing: after `EXPIRES_AT`, send the contract's ETH to an
    address of its choice. It cannot pause, change the root or the times, claim for others, erase
    records or touch anything before expiry. If the owner key is lost, ETH in the contract is stuck
@@ -133,6 +157,9 @@ specifies; none of them puts funds at risk, because a claim moves nothing.
 
 Requester / owner (`0x293a101C65A367263141E0F354f1c6fCD190CEf3`):
 
+- **Before launch:** confirm that the hour-13 tree has **two leaves or more**. If it has exactly
+  one, do not launch this bytecode: that leaf is the root, its proof is empty, and `claim` refuses
+  it. Check every published proof with `verifyLeaf(leaf, proof)` and make sure none is empty.
 - **Before the window:** confirm that `MERKLE_ROOT` is the root of the hour-13 tree and that the
   tree was built with sorted pairs. Publish each participant's `index`, `leaf` and `proof` (or
   the leaf set so that proofs can be derived). The contract cannot be changed if the root is wrong.
@@ -157,7 +184,7 @@ protected deployment tests are fixed to `pragma solidity 0.8.26` and its guidanc
 the version every launch machine carries offline. A Foundry project compiles with one pinned
 compiler, so the source is written for 0.8.24 (`pragma solidity ^0.8.24`, no later language
 feature) and built with the launch's 0.8.26. The whole suite was also run with solc 0.8.24
-(`FOUNDRY_SOLC=0.8.24 forge test`): 65 of 65 tests pass there too. To ship 0.8.24 bytecode instead,
+(`forge test --use 0.8.24`): 76 of 76 tests pass there too. To ship 0.8.24 bytecode instead,
 change the one `solc` line.
 
 ## Build and test
@@ -173,12 +200,16 @@ of each other and of the caller's address.
 
 | Suite | What it proves |
 | ----- | -------------- |
-| `test/TimeLockMerkleDropH13.t.sol` (54 tests, 12 fuzz) | Constants; constructor at any timestamp and not payable; `isWindowOpen` boundaries; `claim` reverts at `UNLOCK_AT - 1`, succeeds at `UNLOCK_AT` and `EXPIRES_AT - 1`, reverts at `EXPIRES_AT`; duplicate claims by the same and by another account; invalid proofs; the order of the four checks; bitmap packing checked in storage; records; `sweepAfterExpiry` gating by caller and by time, zero recipient, refusing recipient, repeated sweeps, a re-entering owner stopped by `ReentrancyGuard`; no pause, upgrade, mint or ownership function and no fallback; no forbidden opcode in the runtime |
-| `test/PatchedRoot.t.sol` (10 tests, 3 fuzz) | Real multi-leaf proofs. The production leaves are not available, so this suite replaces the 32-byte root inside the compiled runtime bytecode with the root of an eight-leaf tree and runs the otherwise unchanged deployed code: every leaf claims with its proof, wrong, truncated, extended and tampered proofs fail, and the time lock applies to valid proofs |
-| `test/Invariants.t.sol` (4 invariants) | Under random sequences of claims, wrong-leaf claims, deposits, owner and stranger sweeps and forward time jumps: claims only inside the window, once per index, only with a valid proof; bitmap and records equal the accepted claims; ETH is conserved and leaves only through the owner after expiry; supply stays 0 |
+| `test/TimeLockMerkleDropH13.t.sol` (60 tests, 13 fuzz) | Constants; constructor at any timestamp and not payable; `isWindowOpen` boundaries; `claim` reverts at `UNLOCK_AT - 1`, succeeds at `UNLOCK_AT` and `EXPIRES_AT - 1`, reverts at `EXPIRES_AT`; duplicate claims by the same and by another account; invalid proofs; the production root with an empty proof refused at any index and time on the bytecode as deployed, and any value with an empty proof refused under fuzzing; the order of the checks; bitmap packing checked in storage; records; `sweepAfterExpiry` gating by caller and by time, zero recipient, the drop itself as recipient (revert, no event, balance intact), refusing recipient, repeated sweeps, a re-entering owner stopped by `ReentrancyGuard`; no pause, upgrade, mint or ownership function and no fallback; no forbidden opcode in the runtime |
+| `test/PatchedRoot.t.sol` (12 tests, 3 fuzz) | Every leaf of the test tree claims with its proof; wrong, truncated, extended and tampered proofs fail; the root with an empty proof fails and leaves every index claimable; the time lock applies to valid proofs; the known limit of security note 1 (an interior node is recorded, and is recognisable as not being a published leaf) |
+| `test/Invariants.t.sol` (4 invariants) | Under random sequences of valid claims, wrong-leaf claims, root-as-leaf claims, deposits, owner and stranger sweeps, sweeps to the drop itself and forward time jumps: claims only inside the window, once per index, only with a valid non-empty proof; bitmap and records equal the accepted claims; ETH is conserved and leaves only through the owner after expiry; supply stays 0 |
 
-Against the production root the only valid pair available to the tests is the root with an empty
-proof (security note 1); the first suite uses it wherever a claim must succeed.
+The production leaves are not available, and since `claim` refuses the root with an empty proof no
+claim can succeed against the production root in a test. Refusals, views, constants and bytecode
+checks run on the contract exactly as deployed. Wherever a claim must succeed, the suites run the
+same compiled runtime bytecode with only its 32-byte root replaced by the root of an eight-leaf
+tree (`test/DropTestBase.sol`); the fixture fails if the root is not found or if any other byte
+differs from the deployed code.
 
 Not done here: Slither and other static analysers were not available on the build machine, and
 passing tests are not an audit. `forge lint` reports `block-timestamp` (the time lock is the

@@ -7,55 +7,12 @@ import {DropTestBase} from "./DropTestBase.sol";
 
 /// @notice Multi-leaf Merkle proofs against the deployed bytecode.
 ///
-/// `MERKLE_ROOT` is a compile-time constant and the leaves under it are not in this repository, so
-/// no real multi-leaf proof can be written against it. These tests take the runtime bytecode the
-/// compiler produced for `TimeLockMerkleDropH13`, replace every occurrence of the 32-byte production
-/// root with the root of an eight-leaf tree built here, and put the result at the contract's
-/// address with `vm.etch`. Everything else, every instruction and every other constant, is the code
-/// that is deployed. `setUp` fails if the root is not found, so the tests cannot silently run
-/// against an unpatched contract.
+/// The production leaves are not in this repository, so these tests run the deployed runtime
+/// bytecode with only its 32-byte root replaced by the root of the eight-leaf tree in
+/// `DropTestBase` (see there). `setUp` fails if the root is not found or anything else changed.
 contract TimeLockMerkleDropH13PatchedRootTest is DropTestBase {
-    uint256 internal constant LEAF_COUNT = 8;
-
-    bytes32[] internal leaves;
-    address[] internal recipients;
-    bytes32 internal testRoot;
-
     function setUp() public {
-        for (uint256 i; i < LEAF_COUNT; ++i) {
-            address recipient = makeAddr(string.concat("recipient-", vm.toString(i)));
-            recipients.push(recipient);
-            // Double-hashed leaf, as OpenZeppelin's StandardMerkleTree builds them.
-            leaves.push(keccak256(bytes.concat(keccak256(abi.encode(DROP_HOUR, i, recipient)))));
-        }
-        (testRoot,) = _rootAndProof(leaves, 0);
-
-        drop = new TimeLockMerkleDropH13();
-        uint256 replaced = _replaceRoot(address(drop), MERKLE_ROOT, testRoot);
-        assertGt(replaced, 0, "production root not found in runtime bytecode");
-        assertEq(drop.MERKLE_ROOT(), testRoot, "patched root must be the one in force");
-    }
-
-    function _replaceRoot(address target, bytes32 from, bytes32 to) internal returns (uint256 replaced) {
-        bytes memory code = target.code;
-        for (uint256 i; i + 32 <= code.length; ++i) {
-            bytes32 word;
-            assembly ("memory-safe") {
-                word := mload(add(add(code, 32), i))
-            }
-            if (word == from) {
-                assembly ("memory-safe") {
-                    mstore(add(add(code, 32), i), to)
-                }
-                ++replaced;
-                i += 31;
-            }
-        }
-        vm.etch(target, code);
-    }
-
-    function _proof(uint256 i) internal view returns (bytes32[] memory proof) {
-        (, proof) = _rootAndProof(leaves, i);
+        drop = _deployPatchedDrop();
     }
 
     function test_Patched_OnlyTheRootChanged() public {
@@ -150,6 +107,45 @@ contract TimeLockMerkleDropH13PatchedRootTest is DropTestBase {
         vm.expectRevert(TimeLockMerkleDropH13.InvalidProof.selector);
         drop.claim(1, MERKLE_ROOT, _noProof());
         _assertUnclaimed(1);
+    }
+
+    /// @dev The root is public. `MerkleProof.verify` accepts it as its own "leaf" with an empty
+    /// proof; `claim` must not, at any index.
+    function test_Claim_RevertsOnRootWithEmptyProof() public {
+        vm.warp(UNLOCK_AT);
+        assertTrue(drop.verifyLeaf(testRoot, _noProof()), "plain MerkleProof.verify accepts it");
+        for (uint256 i; i < LEAF_COUNT; ++i) {
+            vm.expectRevert(TimeLockMerkleDropH13.InvalidProof.selector);
+            vm.prank(recipients[i]);
+            drop.claim(i, testRoot, _noProof());
+            _assertUnclaimed(i);
+        }
+        // The refused attempts cost the participants nothing: every index is still theirs to claim.
+        for (uint256 i; i < LEAF_COUNT; ++i) {
+            vm.prank(recipients[i]);
+            drop.claim(i, leaves[i], _proof(i));
+            _assertClaimed(i, recipients[i], leaves[i], UNLOCK_AT);
+        }
+    }
+
+    /// @dev Known limit, stated in the README (security note 1), not a guarantee: an interior node
+    /// with the rest of its path still verifies, because the leaf is a raw caller-supplied hash and
+    /// the brief gives neither the leaf format nor the depth of the tree. What this pins down is
+    /// that such a record is detectable: its `leaf` is not in the published leaf set.
+    function test_Claim_KnownLimit_InteriorNodeIsRecordedButIsNoPublishedLeaf() public {
+        bytes32[] memory full = _proof(0);
+        bytes32 node = _hashPair(leaves[0], leaves[1]);
+        bytes32[] memory rest = new bytes32[](2);
+        rest[0] = full[1];
+        rest[1] = full[2];
+
+        vm.warp(UNLOCK_AT);
+        drop.claim(6, node, rest);
+        (, bytes32 recorded,) = drop.claimRecord(6);
+        assertEq(recorded, node);
+        for (uint256 i; i < LEAF_COUNT; ++i) {
+            assertTrue(recorded != leaves[i], "an interior node is never a published leaf");
+        }
     }
 
     function testFuzz_Claim_AnyLeafAnyTimeInsideWindow(uint256 leafSeed, uint256 timestamp, address claimant) public {

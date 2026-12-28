@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH13} from "../src/TimeLockMerkleDropH13.sol";
+import {DropTestBase} from "./DropTestBase.sol";
 
 /// @dev Drives the drop with claims, deposits, sweeps and forward time jumps, and counts everything
-/// that should never happen. It never reverts: each call that may fail is caught.
-contract DropHandler is Test {
-    uint256 internal constant UNLOCK_AT = 1_798_696_800;
-    uint256 internal constant EXPIRES_AT = 1_798_783_200;
-    bytes32 internal constant MERKLE_ROOT = 0x5c1348f608ad4e65975bf3470277207c7f2d3b34fb323c57e49546129732a259;
-    address internal constant OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
+/// that should never happen. It never reverts: each call that may fail is caught. The drop it is
+/// given carries the test tree of `DropTestBase`, which the handler rebuilds to form valid claims.
+contract DropHandler is DropTestBase {
     uint256 public constant INDEX_SPACE = 32;
 
-    TimeLockMerkleDropH13 public immutable drop;
     address[3] internal actors;
     address payable[2] internal sweepRecipients;
 
@@ -33,9 +29,12 @@ contract DropHandler is Test {
     uint256 public sweepsBeforeExpiry;
     uint256 public sweepsByStranger;
     uint256 public ownerSweepsRefusedAfterExpiry;
+    uint256 public selfSweepsAccepted;
 
     constructor(TimeLockMerkleDropH13 drop_) {
         drop = drop_;
+        _buildTree();
+        require(drop_.MERKLE_ROOT() == testRoot, "drop does not carry the test tree");
         actors = [makeAddr("actor-0"), makeAddr("actor-1"), makeAddr("actor-2")];
         sweepRecipients = [payable(makeAddr("sweep-0")), payable(makeAddr("sweep-1"))];
         currentTime = UNLOCK_AT - 2 hours;
@@ -67,7 +66,7 @@ contract DropHandler is Test {
         address actor = actors[actorSeed % actors.length];
         bool shouldSucceed = _windowOpen() && !ghostClaimed[index];
         vm.prank(actor);
-        try drop.claim(index, MERKLE_ROOT, new bytes32[](0)) {
+        try drop.claim(index, _leaf(index), _proof(index)) {
             if (!_windowOpen()) ++claimsOutsideWindow;
             if (ghostClaimed[index]) ++duplicateClaimsAccepted;
             ghostClaimed[index] = true;
@@ -80,9 +79,17 @@ contract DropHandler is Test {
     }
 
     function claimWithWrongLeaf(uint256 indexSeed, bytes32 leaf) external atCurrentTime {
-        if (leaf == MERKLE_ROOT) return;
         uint256 index = bound(indexSeed, 0, INDEX_SPACE - 1);
         try drop.claim(index, leaf, new bytes32[](0)) {
+            ++invalidClaimsAccepted;
+        } catch {}
+    }
+
+    /// @dev The public root as "leaf" with an empty proof: what anyone can form without the tree.
+    function claimWithRootAndNoProof(uint256 indexSeed, uint256 actorSeed) external atCurrentTime {
+        uint256 index = bound(indexSeed, 0, INDEX_SPACE - 1);
+        vm.prank(actors[actorSeed % actors.length]);
+        try drop.claim(index, testRoot, new bytes32[](0)) {
             ++invalidClaimsAccepted;
         } catch {}
     }
@@ -107,6 +114,13 @@ contract DropHandler is Test {
         }
     }
 
+    function sweepToTheDropItself() external atCurrentTime {
+        vm.prank(OWNER);
+        try drop.sweepAfterExpiry(payable(address(drop))) {
+            ++selfSweepsAccepted;
+        } catch {}
+    }
+
     function sweepAsStranger(uint256 actorSeed) external atCurrentTime {
         address actor = actors[actorSeed % actors.length];
         vm.prank(actor);
@@ -117,18 +131,14 @@ contract DropHandler is Test {
 }
 
 /// @notice Stateful fuzzing: whatever order claims, deposits, sweeps and time jumps come in.
-contract TimeLockMerkleDropH13InvariantTest is Test {
-    uint256 internal constant EXPIRES_AT = 1_798_783_200;
-    bytes32 internal constant MERKLE_ROOT = 0x5c1348f608ad4e65975bf3470277207c7f2d3b34fb323c57e49546129732a259;
-
-    TimeLockMerkleDropH13 internal drop;
+contract TimeLockMerkleDropH13InvariantTest is DropTestBase {
     DropHandler internal handler;
 
     function setUp() public {
-        drop = new TimeLockMerkleDropH13();
+        drop = _deployPatchedDrop();
         handler = new DropHandler(drop);
 
-        bytes4[] memory selectors = new bytes4[](7);
+        bytes4[] memory selectors = new bytes4[](9);
         selectors[0] = DropHandler.advanceTime.selector;
         selectors[1] = DropHandler.jumpToBoundary.selector;
         selectors[2] = DropHandler.claim.selector;
@@ -136,11 +146,14 @@ contract TimeLockMerkleDropH13InvariantTest is Test {
         selectors[4] = DropHandler.fund.selector;
         selectors[5] = DropHandler.sweepAsOwner.selector;
         selectors[6] = DropHandler.sweepAsStranger.selector;
+        selectors[7] = DropHandler.claimWithRootAndNoProof.selector;
+        selectors[8] = DropHandler.sweepToTheDropItself.selector;
         targetContract(address(handler));
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
     }
 
-    /// @dev Claims happen only inside the window, once per index, and only with a valid proof.
+    /// @dev Claims happen only inside the window, once per index, and only with a valid proof of
+    /// at least one sibling: never with the root itself or any other value and an empty proof.
     function invariant_ClaimsFollowTheRules() public view {
         assertEq(handler.claimsOutsideWindow(), 0, "claim outside window");
         assertEq(handler.duplicateClaimsAccepted(), 0, "duplicate claim");
@@ -157,7 +170,7 @@ contract TimeLockMerkleDropH13InvariantTest is Test {
                 ++claimed;
                 assertTrue(drop.isClaimed(index));
                 assertEq(claimant, handler.ghostClaimant(index));
-                assertEq(leaf, MERKLE_ROOT);
+                assertEq(leaf, _leaf(index));
                 assertEq(uint256(claimedAt), handler.ghostClaimedAt(index));
             } else {
                 assertFalse(drop.isClaimed(index));
@@ -176,6 +189,7 @@ contract TimeLockMerkleDropH13InvariantTest is Test {
         assertEq(handler.sweepsBeforeExpiry(), 0, "sweep before expiry");
         assertEq(handler.sweepsByStranger(), 0, "sweep by non-owner");
         assertEq(handler.ownerSweepsRefusedAfterExpiry(), 0, "owner sweep refused after expiry");
+        assertEq(handler.selfSweepsAccepted(), 0, "sweep to the drop itself accepted");
         if (handler.currentTime() < EXPIRES_AT) assertEq(handler.swept(), 0, "ETH left before expiry");
     }
 

@@ -41,35 +41,41 @@ contract ReenteringOwner {
     }
 }
 
-/// @notice Unit, fuzz and vm.warp tests of the contract as it is deployed, against the real root.
+/// @notice Unit, fuzz and vm.warp tests of the contract.
 ///
-/// The leaves under the production root are the requester's and are not in this repository. The one
-/// (leaf, proof) pair that anyone can form for a known root is the root itself with an empty proof,
-/// which `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` accepts by construction; these tests use it
-/// wherever a claim must succeed. Multi-leaf proofs are exercised in `PatchedRoot.t.sol`.
+/// The leaves under the production root are the requester's and are not in this repository, and
+/// `claim` refuses the one pair anyone can form for a known root, the root itself with an empty
+/// proof. So no claim can succeed against the production root here. `production` is the contract
+/// exactly as deployed: it carries the constants, the views, the refusals and the bytecode checks.
+/// `drop` is the same runtime bytecode with only the 32-byte root replaced by the root of the test
+/// tree in `DropTestBase`: it carries every test in which a claim must succeed, always with a real
+/// leaf and its three-sibling proof.
 contract TimeLockMerkleDropH13Test is DropTestBase {
+    TimeLockMerkleDropH13 internal production;
+
     function setUp() public {
-        drop = new TimeLockMerkleDropH13();
+        production = new TimeLockMerkleDropH13();
+        drop = _deployPatchedDrop();
     }
 
     function _claimAs(address claimant, uint256 index) internal {
         vm.prank(claimant);
-        drop.claim(index, MERKLE_ROOT, _noProof());
+        drop.claim(index, _leaf(index), _proof(index));
     }
 
     // ------------------------------------------------------------------ constants and views
 
     function test_Constants_MatchTheBrief() public view {
-        assertEq(drop.DROP_HOUR(), 13);
-        assertEq(drop.UNLOCK_AT(), 1_798_696_800);
-        assertEq(drop.EXPIRES_AT(), 1_798_783_200);
-        assertEq(drop.EXPIRES_AT() - drop.UNLOCK_AT(), 86_400, "exact 24 hour window");
-        assertEq(drop.EXPIRES_AT() - drop.UNLOCK_AT(), 24 hours);
-        assertEq(drop.MERKLE_ROOT(), 0x5c1348f608ad4e65975bf3470277207c7f2d3b34fb323c57e49546129732a259);
+        assertEq(production.DROP_HOUR(), 13);
+        assertEq(production.UNLOCK_AT(), 1_798_696_800);
+        assertEq(production.EXPIRES_AT(), 1_798_783_200);
+        assertEq(production.EXPIRES_AT() - production.UNLOCK_AT(), 86_400, "exact 24 hour window");
+        assertEq(production.EXPIRES_AT() - production.UNLOCK_AT(), 24 hours);
+        assertEq(production.MERKLE_ROOT(), 0x5c1348f608ad4e65975bf3470277207c7f2d3b34fb323c57e49546129732a259);
     }
 
     function test_SymbolIsTLMD13() public view {
-        assertEq(drop.symbol(), "TLMD13");
+        assertEq(production.symbol(), "TLMD13");
     }
 
     function test_TotalSupplyIsZero_BeforeDuringAndAfterClaims() public {
@@ -83,11 +89,11 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
     }
 
     function test_Owner_IsTheLaunchOwner_NotTheDeployer() public view {
-        assertEq(drop.owner(), OWNER);
-        assertEq(drop.OWNER(), OWNER);
-        assertTrue(drop.owner() != address(this), "deployer must not be owner");
-        assertTrue(drop.owner() != tx.origin, "tx.origin must not be owner");
-        assertTrue(drop.owner() != address(0));
+        assertEq(production.owner(), OWNER);
+        assertEq(production.OWNER(), OWNER);
+        assertTrue(production.owner() != address(this), "deployer must not be owner");
+        assertTrue(production.owner() != tx.origin, "tx.origin must not be owner");
+        assertTrue(production.owner() != address(0));
     }
 
     function test_Constructor_DoesNotRevertAtAnyBoundaryTimestamp() public {
@@ -119,51 +125,51 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
 
     function test_IsWindowOpen_Boundaries() public {
         vm.warp(0);
-        assertFalse(drop.isWindowOpen());
+        assertFalse(production.isWindowOpen());
         vm.warp(UNLOCK_AT - 1);
-        assertFalse(drop.isWindowOpen());
+        assertFalse(production.isWindowOpen());
         vm.warp(UNLOCK_AT);
-        assertTrue(drop.isWindowOpen());
+        assertTrue(production.isWindowOpen());
         vm.warp(UNLOCK_AT + 12 hours);
-        assertTrue(drop.isWindowOpen());
+        assertTrue(production.isWindowOpen());
         vm.warp(EXPIRES_AT - 1);
-        assertTrue(drop.isWindowOpen());
+        assertTrue(production.isWindowOpen());
         vm.warp(EXPIRES_AT);
-        assertFalse(drop.isWindowOpen());
+        assertFalse(production.isWindowOpen());
         vm.warp(EXPIRES_AT + 1);
-        assertFalse(drop.isWindowOpen());
+        assertFalse(production.isWindowOpen());
     }
 
     function testFuzz_IsWindowOpen_MatchesDefinition(uint256 timestamp) public {
         vm.warp(timestamp);
-        assertEq(drop.isWindowOpen(), timestamp >= UNLOCK_AT && timestamp < EXPIRES_AT);
+        assertEq(production.isWindowOpen(), timestamp >= UNLOCK_AT && timestamp < EXPIRES_AT);
     }
 
     // ------------------------------------------------------------------ verifyLeaf
 
     function test_VerifyLeaf_AcceptsRootWithEmptyProof() public view {
-        assertTrue(drop.verifyLeaf(MERKLE_ROOT, _noProof()));
+        assertTrue(production.verifyLeaf(MERKLE_ROOT, _noProof()));
     }
 
     function test_VerifyLeaf_RejectsWrongLeafAndPaddedProof() public view {
-        assertFalse(drop.verifyLeaf(bytes32(0), _noProof()));
-        assertFalse(drop.verifyLeaf(keccak256("not a leaf"), _noProof()));
+        assertFalse(production.verifyLeaf(bytes32(0), _noProof()));
+        assertFalse(production.verifyLeaf(keccak256("not a leaf"), _noProof()));
         bytes32[] memory padded = new bytes32[](1);
-        assertFalse(drop.verifyLeaf(MERKLE_ROOT, padded), "root with a sibling is not the root");
+        assertFalse(production.verifyLeaf(MERKLE_ROOT, padded), "root with a sibling is not the root");
     }
 
     function test_VerifyLeaf_IgnoresTimeAndClaimState() public {
         vm.warp(1);
-        assertTrue(drop.verifyLeaf(MERKLE_ROOT, _noProof()));
+        assertTrue(drop.verifyLeaf(_leaf(5), _proof(5)));
         vm.warp(UNLOCK_AT);
         _claimAs(alice, 5);
-        assertTrue(drop.verifyLeaf(MERKLE_ROOT, _noProof()));
+        assertTrue(drop.verifyLeaf(_leaf(5), _proof(5)));
         vm.warp(EXPIRES_AT + 365 days);
-        assertTrue(drop.verifyLeaf(MERKLE_ROOT, _noProof()));
+        assertTrue(drop.verifyLeaf(_leaf(5), _proof(5)));
     }
 
     function testFuzz_VerifyLeaf_EqualsOpenZeppelinVerify(bytes32 leaf, bytes32[] calldata proof) public view {
-        assertEq(drop.verifyLeaf(leaf, proof), MerkleProof.verify(proof, MERKLE_ROOT, leaf));
+        assertEq(production.verifyLeaf(leaf, proof), MerkleProof.verify(proof, MERKLE_ROOT, leaf));
     }
 
     // ------------------------------------------------------------------ claim: the time lock
@@ -172,49 +178,49 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         vm.warp(UNLOCK_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH13.NotYetUnlocked.selector);
         vm.prank(alice);
-        drop.claim(0, MERKLE_ROOT, _noProof());
+        drop.claim(0, _leaf(0), _proof(0));
         _assertUnclaimed(0);
     }
 
     function test_Claim_SucceedsExactlyAtUnlock() public {
         vm.warp(UNLOCK_AT);
         vm.expectEmit(true, true, true, true, address(drop));
-        emit DropClaimed(13, 0, alice, MERKLE_ROOT, uint64(UNLOCK_AT));
+        emit DropClaimed(13, 0, alice, _leaf(0), uint64(UNLOCK_AT));
         vm.prank(alice);
-        drop.claim(0, MERKLE_ROOT, _noProof());
-        _assertClaimed(0, alice, MERKLE_ROOT, UNLOCK_AT);
+        drop.claim(0, _leaf(0), _proof(0));
+        _assertClaimed(0, alice, _leaf(0), UNLOCK_AT);
     }
 
     function test_Claim_SucceedsAtLastSecondOfWindow() public {
         vm.warp(EXPIRES_AT - 1);
         vm.expectEmit(true, true, true, true, address(drop));
-        emit DropClaimed(13, 7, bob, MERKLE_ROOT, uint64(EXPIRES_AT - 1));
+        emit DropClaimed(13, 7, bob, _leaf(7), uint64(EXPIRES_AT - 1));
         vm.prank(bob);
-        drop.claim(7, MERKLE_ROOT, _noProof());
-        _assertClaimed(7, bob, MERKLE_ROOT, EXPIRES_AT - 1);
+        drop.claim(7, _leaf(7), _proof(7));
+        _assertClaimed(7, bob, _leaf(7), EXPIRES_AT - 1);
     }
 
     function test_Claim_RevertsExactlyAtExpiry() public {
         vm.warp(EXPIRES_AT);
         vm.expectRevert(TimeLockMerkleDropH13.DropExpired.selector);
         vm.prank(alice);
-        drop.claim(0, MERKLE_ROOT, _noProof());
+        drop.claim(0, _leaf(0), _proof(0));
         _assertUnclaimed(0);
     }
 
     function test_Claim_RevertsLongAfterExpiry() public {
         vm.warp(EXPIRES_AT + 3650 days);
         vm.expectRevert(TimeLockMerkleDropH13.DropExpired.selector);
-        drop.claim(0, MERKLE_ROOT, _noProof());
+        drop.claim(0, _leaf(0), _proof(0));
         vm.warp(type(uint64).max);
         vm.expectRevert(TimeLockMerkleDropH13.DropExpired.selector);
-        drop.claim(0, MERKLE_ROOT, _noProof());
+        drop.claim(0, _leaf(0), _proof(0));
     }
 
     function test_Claim_RevertsAtTimestampZero() public {
         vm.warp(0);
         vm.expectRevert(TimeLockMerkleDropH13.NotYetUnlocked.selector);
-        drop.claim(0, MERKLE_ROOT, _noProof());
+        drop.claim(0, _leaf(0), _proof(0));
     }
 
     function testFuzz_Claim_RevertsBeforeUnlock(uint256 timestamp, uint256 index) public {
@@ -222,7 +228,7 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         vm.warp(timestamp);
         vm.expectRevert(TimeLockMerkleDropH13.NotYetUnlocked.selector);
         vm.prank(alice);
-        drop.claim(index, MERKLE_ROOT, _noProof());
+        drop.claim(index, _leaf(index), _proof(index));
         _assertUnclaimed(index);
     }
 
@@ -231,7 +237,7 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         vm.warp(timestamp);
         vm.expectRevert(TimeLockMerkleDropH13.DropExpired.selector);
         vm.prank(alice);
-        drop.claim(index, MERKLE_ROOT, _noProof());
+        drop.claim(index, _leaf(index), _proof(index));
         _assertUnclaimed(index);
     }
 
@@ -239,10 +245,10 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         timestamp = bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1);
         vm.warp(timestamp);
         vm.expectEmit(true, true, true, true, address(drop));
-        emit DropClaimed(13, index, claimant, MERKLE_ROOT, uint64(timestamp));
+        emit DropClaimed(13, index, claimant, _leaf(index), uint64(timestamp));
         vm.prank(claimant);
-        drop.claim(index, MERKLE_ROOT, _noProof());
-        _assertClaimed(index, claimant, MERKLE_ROOT, timestamp);
+        drop.claim(index, _leaf(index), _proof(index));
+        _assertClaimed(index, claimant, _leaf(index), timestamp);
         assertEq(drop.totalSupply(), 0);
     }
 
@@ -253,7 +259,7 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         _claimAs(alice, 3);
         vm.expectRevert(TimeLockMerkleDropH13.AlreadyClaimed.selector);
         vm.prank(alice);
-        drop.claim(3, MERKLE_ROOT, _noProof());
+        drop.claim(3, _leaf(3), _proof(3));
     }
 
     function test_Claim_RevertsOnDuplicateByAnotherClaimant_RecordUnchanged() public {
@@ -262,8 +268,8 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         vm.warp(UNLOCK_AT + 5000);
         vm.expectRevert(TimeLockMerkleDropH13.AlreadyClaimed.selector);
         vm.prank(bob);
-        drop.claim(3, MERKLE_ROOT, _noProof());
-        _assertClaimed(3, alice, MERKLE_ROOT, UNLOCK_AT + 100);
+        drop.claim(3, _leaf(3), _proof(3));
+        _assertClaimed(3, alice, _leaf(3), UNLOCK_AT + 100);
     }
 
     function test_Claim_DuplicateStillRevertsAtLastSecond() public {
@@ -272,7 +278,7 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         vm.warp(EXPIRES_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH13.AlreadyClaimed.selector);
         vm.prank(alice);
-        drop.claim(3, MERKLE_ROOT, _noProof());
+        drop.claim(3, _leaf(3), _proof(3));
     }
 
     function testFuzz_Claim_SecondClaimOfAnIndexAlwaysReverts(uint256 index, uint256 firstAt, uint256 secondAt) public {
@@ -283,8 +289,8 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         vm.warp(secondAt);
         vm.expectRevert(TimeLockMerkleDropH13.AlreadyClaimed.selector);
         vm.prank(bob);
-        drop.claim(index, MERKLE_ROOT, _noProof());
-        _assertClaimed(index, alice, MERKLE_ROOT, firstAt);
+        drop.claim(index, _leaf(index), _proof(index));
+        _assertClaimed(index, alice, _leaf(index), firstAt);
     }
 
     // ------------------------------------------------------------------ claim: proofs
@@ -310,7 +316,59 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         vm.prank(bob);
         drop.claim(9, keccak256("wrong"), _noProof());
         _claimAs(alice, 9);
-        _assertClaimed(9, alice, MERKLE_ROOT, UNLOCK_AT);
+        _assertClaimed(9, alice, _leaf(9), UNLOCK_AT);
+    }
+
+    /// @dev The root is a public constant, and `MerkleProof.verify` accepts it as its own "leaf"
+    /// with an empty proof. `claim` must not: an account that knows nothing about the tree could
+    /// otherwise take any index. On the bytecode as deployed, with the production root.
+    function test_Claim_RevertsOnProductionRootWithEmptyProof_AtAnyIndex() public {
+        address stranger = makeAddr("stranger");
+        assertTrue(production.verifyLeaf(MERKLE_ROOT, _noProof()), "plain MerkleProof.verify accepts it");
+        uint256[3] memory times = [UNLOCK_AT, UNLOCK_AT + 12 hours, EXPIRES_AT - 1];
+        uint256[6] memory indices = [uint256(0), 1, 2, 255, 256, type(uint256).max];
+        for (uint256 t; t < times.length; ++t) {
+            vm.warp(times[t]);
+            for (uint256 i; i < indices.length; ++i) {
+                vm.expectRevert(TimeLockMerkleDropH13.InvalidProof.selector);
+                vm.prank(stranger);
+                production.claim(indices[i], MERKLE_ROOT, _noProof());
+                _assertUnclaimed(production, indices[i]);
+            }
+        }
+    }
+
+    function test_Claim_RevertsOnRootWithEmptyProof_IndexStaysClaimable() public {
+        vm.warp(UNLOCK_AT);
+        assertTrue(drop.verifyLeaf(testRoot, _noProof()), "plain MerkleProof.verify accepts it");
+        vm.expectRevert(TimeLockMerkleDropH13.InvalidProof.selector);
+        vm.prank(bob);
+        drop.claim(2, testRoot, _noProof());
+        _assertUnclaimed(2);
+
+        _claimAs(alice, 2);
+        _assertClaimed(2, alice, _leaf(2), UNLOCK_AT);
+    }
+
+    function testFuzz_Claim_EmptyProofNeverClaims(
+        uint256 index,
+        uint256 timestamp,
+        bytes32 leaf,
+        address claimant,
+        bool useRoot
+    ) public {
+        timestamp = bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1);
+        vm.warp(timestamp);
+
+        vm.expectRevert(TimeLockMerkleDropH13.InvalidProof.selector);
+        vm.prank(claimant);
+        production.claim(index, useRoot ? MERKLE_ROOT : leaf, _noProof());
+        _assertUnclaimed(production, index);
+
+        vm.expectRevert(TimeLockMerkleDropH13.InvalidProof.selector);
+        vm.prank(claimant);
+        drop.claim(index, useRoot ? testRoot : leaf, _noProof());
+        _assertUnclaimed(index);
     }
 
     function testFuzz_Claim_RevertsOnArbitraryLeafAndProof(
@@ -319,12 +377,12 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         bytes32 leaf,
         bytes32[] calldata proof
     ) public {
-        vm.assume(!MerkleProof.verify(proof, MERKLE_ROOT, leaf));
+        vm.assume(proof.length == 0 || !MerkleProof.verify(proof, MERKLE_ROOT, leaf));
         timestamp = bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1);
         vm.warp(timestamp);
         vm.expectRevert(TimeLockMerkleDropH13.InvalidProof.selector);
-        drop.claim(index, leaf, proof);
-        _assertUnclaimed(index);
+        production.claim(index, leaf, proof);
+        _assertUnclaimed(production, index);
     }
 
     // ------------------------------------------------------------------ claim: order of checks
@@ -340,7 +398,7 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         _claimAs(alice, 0);
         vm.warp(EXPIRES_AT);
         vm.expectRevert(TimeLockMerkleDropH13.DropExpired.selector);
-        drop.claim(0, MERKLE_ROOT, _noProof());
+        drop.claim(0, _leaf(0), _proof(0));
         vm.expectRevert(TimeLockMerkleDropH13.DropExpired.selector);
         drop.claim(1, keccak256("wrong"), _noProof());
     }
@@ -350,6 +408,21 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         _claimAs(alice, 0);
         vm.expectRevert(TimeLockMerkleDropH13.AlreadyClaimed.selector);
         drop.claim(0, keccak256("wrong"), _noProof());
+    }
+
+    function test_Claim_CheckOrder_TimeLockAndClaimedBeforeEmptyProof() public {
+        vm.warp(UNLOCK_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH13.NotYetUnlocked.selector);
+        drop.claim(0, testRoot, _noProof());
+
+        vm.warp(UNLOCK_AT);
+        _claimAs(alice, 0);
+        vm.expectRevert(TimeLockMerkleDropH13.AlreadyClaimed.selector);
+        drop.claim(0, testRoot, _noProof());
+
+        vm.warp(EXPIRES_AT);
+        vm.expectRevert(TimeLockMerkleDropH13.DropExpired.selector);
+        drop.claim(1, testRoot, _noProof());
     }
 
     // ------------------------------------------------------------------ claim: bitmap and records
@@ -383,7 +456,7 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
     function test_Claim_WorksAtTheLargestIndex() public {
         vm.warp(UNLOCK_AT);
         _claimAs(alice, type(uint256).max);
-        _assertClaimed(type(uint256).max, alice, MERKLE_ROOT, UNLOCK_AT);
+        _assertClaimed(type(uint256).max, alice, _leaf(type(uint256).max), UNLOCK_AT);
         _assertUnclaimed(type(uint256).max - 1);
         _assertUnclaimed(0);
     }
@@ -392,18 +465,18 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         vm.assume(index != other);
         vm.warp(UNLOCK_AT + 1);
         _claimAs(alice, index);
-        _assertClaimed(index, alice, MERKLE_ROOT, UNLOCK_AT + 1);
+        _assertClaimed(index, alice, _leaf(index), UNLOCK_AT + 1);
         _assertUnclaimed(other);
         _claimAs(bob, other);
-        _assertClaimed(other, bob, MERKLE_ROOT, UNLOCK_AT + 1);
-        _assertClaimed(index, alice, MERKLE_ROOT, UNLOCK_AT + 1);
+        _assertClaimed(other, bob, _leaf(other), UNLOCK_AT + 1);
+        _assertClaimed(index, alice, _leaf(index), UNLOCK_AT + 1);
     }
 
     function test_Claim_RecordsSurviveExpiry() public {
         vm.warp(UNLOCK_AT + 42);
         _claimAs(alice, 11);
         vm.warp(EXPIRES_AT + 30 days);
-        _assertClaimed(11, alice, MERKLE_ROOT, UNLOCK_AT + 42);
+        _assertClaimed(11, alice, _leaf(11), UNLOCK_AT + 42);
     }
 
     function test_Claim_IsNotPayable() public {
@@ -411,7 +484,7 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         vm.deal(alice, 1 ether);
         vm.prank(alice);
         (bool ok,) =
-            address(drop).call{value: 1 wei}(abi.encodeCall(TimeLockMerkleDropH13.claim, (0, MERKLE_ROOT, _noProof())));
+            address(drop).call{value: 1 wei}(abi.encodeCall(TimeLockMerkleDropH13.claim, (0, _leaf(0), _proof(0))));
         assertFalse(ok, "claim must refuse ETH");
         _assertUnclaimed(0);
     }
@@ -543,6 +616,44 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         assertEq(address(drop).balance, 1 ether);
     }
 
+    /// @dev Paying the drop itself would move nothing and still announce a sweep.
+    function test_Sweep_RevertsWhenRecipientIsTheDropItself_NoEventNoMove() public {
+        vm.deal(address(production), 1 ether);
+        vm.warp(EXPIRES_AT);
+        bytes memory sweepToSelf =
+            abi.encodeCall(TimeLockMerkleDropH13.sweepAfterExpiry, (payable(address(production))));
+        vm.recordLogs();
+        vm.prank(OWNER);
+        (bool ok, bytes memory data) = address(production).call(sweepToSelf);
+        assertFalse(ok, "sweeping to the drop itself must revert");
+        assertEq(data, abi.encodeWithSelector(TimeLockMerkleDropH13.SweepToSelf.selector));
+        assertEq(vm.getRecordedLogs().length, 0, "neither SweptAfterExpiry nor EthReceived");
+        assertEq(address(production).balance, 1 ether);
+
+        vm.prank(OWNER);
+        production.sweepAfterExpiry(payable(bob));
+        assertEq(bob.balance, 1 ether);
+        assertEq(address(production).balance, 0);
+    }
+
+    function test_Sweep_CheckOrder_CallerAndTimeBeforeRecipient() public {
+        vm.warp(EXPIRES_AT);
+        vm.expectRevert(TimeLockMerkleDropH13.NotOwner.selector);
+        vm.prank(alice);
+        drop.sweepAfterExpiry(payable(address(drop)));
+        vm.expectRevert(TimeLockMerkleDropH13.NotOwner.selector);
+        vm.prank(alice);
+        drop.sweepAfterExpiry(payable(address(0)));
+
+        vm.warp(EXPIRES_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH13.NotYetExpired.selector);
+        vm.prank(OWNER);
+        drop.sweepAfterExpiry(payable(address(drop)));
+        vm.expectRevert(TimeLockMerkleDropH13.NotYetExpired.selector);
+        vm.prank(OWNER);
+        drop.sweepAfterExpiry(payable(address(0)));
+    }
+
     function test_Sweep_RevertsWhenRecipientRefuses_ThenAnotherRecipientWorks() public {
         RejectingRecipient rejecting = new RejectingRecipient();
         vm.deal(address(drop), 1 ether);
@@ -583,7 +694,7 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         vm.warp(EXPIRES_AT);
         vm.prank(OWNER);
         drop.sweepAfterExpiry(payable(bob));
-        _assertClaimed(2, alice, MERKLE_ROOT, UNLOCK_AT);
+        _assertClaimed(2, alice, _leaf(2), UNLOCK_AT);
     }
 
     // ------------------------------------------------------------------ no other surface
@@ -626,22 +737,22 @@ contract TimeLockMerkleDropH13Test is DropTestBase {
         ];
         for (uint256 i; i < calls.length; ++i) {
             vm.prank(OWNER);
-            (bool ok,) = address(drop).call(calls[i]);
+            (bool ok,) = address(production).call(calls[i]);
             assertFalse(ok, "function must not exist");
         }
-        assertEq(drop.owner(), OWNER);
+        assertEq(production.owner(), OWNER);
     }
 
     function testFuzz_UnknownSelectorsRevert(bytes4 selector, bytes calldata data, address caller) public {
         vm.assume(!_isKnownSelector(selector));
         vm.warp(EXPIRES_AT);
         vm.prank(caller);
-        (bool ok,) = address(drop).call(bytes.concat(selector, data));
+        (bool ok,) = address(production).call(bytes.concat(selector, data));
         assertFalse(ok, "there is no fallback");
     }
 
     function test_Runtime_HasNoDelegatecallCallcodeOrSelfdestruct() public view {
-        bytes memory code = address(drop).code;
+        bytes memory code = address(production).code;
         assertGt(code.length, 0);
         assertLe(code.length, 24_576);
         bool reachable = true;

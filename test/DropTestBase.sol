@@ -29,8 +29,12 @@ abstract contract DropTestBase is Test {
     }
 
     function _assertUnclaimed(uint256 index) internal view {
-        assertFalse(drop.isClaimed(index), "index must be unclaimed");
-        (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(index);
+        _assertUnclaimed(drop, index);
+    }
+
+    function _assertUnclaimed(TimeLockMerkleDropH13 target, uint256 index) internal view {
+        assertFalse(target.isClaimed(index), "index must be unclaimed");
+        (address claimant, bytes32 leaf, uint64 claimedAt) = target.claimRecord(index);
         assertEq(claimant, address(0), "unclaimed claimant");
         assertEq(leaf, bytes32(0), "unclaimed leaf");
         assertEq(claimedAt, 0, "unclaimed time");
@@ -77,5 +81,80 @@ abstract contract DropTestBase is Test {
             position >>= 1;
         }
         root = level[0];
+    }
+
+    // ------------------------------------------------------------------ the test tree
+    //
+    // `MERKLE_ROOT` is a compile-time constant, the leaves under it are not in this repository, and
+    // `claim` refuses the root itself with an empty proof, so no claim can succeed against the
+    // production root here. Wherever a claim must succeed, the suites take the runtime bytecode the
+    // compiler produced for `TimeLockMerkleDropH13`, replace every occurrence of the 32-byte
+    // production root with the root of the eight-leaf tree below, and put the result at the
+    // contract's address with `vm.etch`. Every instruction and every other constant is the code that
+    // is deployed.
+
+    uint256 internal constant LEAF_COUNT = 8;
+
+    bytes32[] internal leaves;
+    address[] internal recipients;
+    bytes32 internal testRoot;
+
+    function _buildTree() internal {
+        for (uint256 i; i < LEAF_COUNT; ++i) {
+            address recipient = makeAddr(string.concat("recipient-", vm.toString(i)));
+            recipients.push(recipient);
+            // Double-hashed leaf, as OpenZeppelin's StandardMerkleTree builds them.
+            leaves.push(keccak256(bytes.concat(keccak256(abi.encode(DROP_HOUR, i, recipient)))));
+        }
+        (testRoot,) = _rootAndProof(leaves, 0);
+    }
+
+    /// @dev A fresh drop whose root is `testRoot`. Fails if the production root is not found in the
+    /// runtime bytecode or if anything but the root changed, so a suite cannot silently run against
+    /// an unpatched or otherwise altered contract.
+    function _deployPatchedDrop() internal returns (TimeLockMerkleDropH13 patched) {
+        if (leaves.length == 0) _buildTree();
+        patched = new TimeLockMerkleDropH13();
+        bytes memory original = address(patched).code;
+        uint256 replaced = _replaceRoot(address(patched), MERKLE_ROOT, testRoot);
+        assertGt(replaced, 0, "production root not found in runtime bytecode");
+        assertEq(patched.MERKLE_ROOT(), testRoot, "patched root must be the one in force");
+
+        bytes memory code = address(patched).code;
+        assertEq(code.length, original.length, "patching must not change the code size");
+        uint256 changed;
+        for (uint256 i; i < code.length; ++i) {
+            if (code[i] != original[i]) ++changed;
+        }
+        assertLe(changed, 32 * replaced, "only the root's bytes may differ from the deployed code");
+    }
+
+    function _replaceRoot(address target, bytes32 from, bytes32 to) internal returns (uint256 replaced) {
+        bytes memory code = target.code;
+        for (uint256 i; i + 32 <= code.length; ++i) {
+            bytes32 word;
+            assembly ("memory-safe") {
+                word := mload(add(add(code, 32), i))
+            }
+            if (word == from) {
+                assembly ("memory-safe") {
+                    mstore(add(add(code, 32), i), to)
+                }
+                ++replaced;
+                i += 31;
+            }
+        }
+        vm.etch(target, code);
+    }
+
+    /// @dev The leaf the suites present at `index`. The contract does not bind a leaf to an index
+    /// (README, security note 1), so leaf `index % LEAF_COUNT` is a valid claim at any index.
+    function _leaf(uint256 index) internal view returns (bytes32) {
+        return leaves[index % LEAF_COUNT];
+    }
+
+    /// @dev The proof of `_leaf(index)`: three siblings.
+    function _proof(uint256 index) internal view returns (bytes32[] memory proof) {
+        (, proof) = _rootAndProof(leaves, index % LEAF_COUNT);
     }
 }
